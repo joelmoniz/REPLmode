@@ -378,6 +378,7 @@ public class CommandList {
    * <code>size()</code> method.
    * @deprecated No longer used
    */
+  @Deprecated
   public void clear() {
     commandList.clear();
     clearUndoStack();

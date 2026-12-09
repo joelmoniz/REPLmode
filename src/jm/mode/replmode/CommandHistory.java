@@ -44,6 +44,7 @@ public class CommandHistory {
    * @deprecated This variable is no longer needed, 
    * but is kept for old time's sake.
    */
+  @Deprecated
   int previousClearLine;
 
   /**

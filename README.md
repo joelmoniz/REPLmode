@@ -1,5 +1,5 @@
-REPL Mode for Processing 3.0
-============================
+REPL Mode for Processing 4
+==========================
 
 About
 -----
@@ -25,26 +25,56 @@ Using the additional features of the mode is simple:
 
 Requirements
 ------------
-* Processing 3.11a or later (preferably the latest version built from Github).
-* Apache Ant to build.
+* Processing 4.3 or later.
+* To build: a JDK 17 or newer and [Gradle](https://gradle.org/install/) 8.x.
+
+Older versions of this mode (1.x) targeted Processing 3 and relied on
+HotswapAgent/DCEVM; they do not work with Processing 4.
+
+Installing a build
+------------------
+Copy the `REPLMode` folder (from `build/mode/` after building, or from a
+release zip) into the `modes` folder of your sketchbook, then restart
+Processing and pick **REPL Mode** from the mode menu at the top right of the
+editor.
 
 Building from Source
----------------------
-To build REPL Mode from source (recommended), do the following:
+--------------------
+1. Tell the build where Processing is installed, either in `gradle.properties`
+   or on the command line. `processing.path` is the folder that contains
+   `lib/`, `core/` and `modes/`:
+   * Linux: wherever you extracted the download, e.g. `/opt/processing-4.3`
+   * Windows: e.g. `C:/Program Files/Processing`
+   * macOS: `/Applications/Processing.app/Contents/Java`
+2. Build and install:
+   ```bash
+   gradle installMode -Pprocessing.path=/path/to/processing
+   ```
+   This compiles against that Processing version, assembles the mode in
+   `build/mode/REPLMode` and copies it into `<sketchbook>/modes/REPLMode`.
+   The sketchbook defaults to `~/Documents/Processing` (`~/sketchbook` on
+   Linux); set `sketchbook.path` if yours lives elsewhere.
+3. Restart Processing.
 
-1. Setup the correct paths in the `resources/build.properties` file. The following are likely the only paths that you will manually have to set:
-  * `processing.source.base` : Represents the path to the processing source directory
-  * `processing.classes.core` : Represents the path to the core.jar file
-  * `processing.classes.pde` : Represents the path to the pde.jar file
-  * `processing.modes` : Represents the path to the folder where the mode is to be installed (usually the `modes` folder inside the sketchbook)
-  * `processing.executable` : Represents the path to the processing executable
+Other tasks: `gradle build` (assemble only) and `gradle distZip`
+(`build/dist/REPLMode.zip` and `REPLMode.txt`, for a contribution release).
 
-2. In the command prompt or terminal, simply run `ant run` from the resources directory (where the build.xml and build.properties files are present).
+The build copies `keywords.txt` and the `theme/` icons from the Java mode of
+the Processing you compile against, since Java mode loads them from the
+current mode's folder.
 
 Using the hot-swapper
 ---------------------
 
-Using the hot-swap feature is super simple- simply save the sketch and run it and leave the sketch window open, and after making the required changes, save the sketch to have the sketch window display the contents of the updated sketch.
+Run the sketch and leave the sketch window open. Edit the code and save
+(Ctrl/Cmd+S): the new code is swapped into the running sketch without
+restarting it.
+
+Hot swapping uses the JVM's built-in class redefinition (through the debugger
+connection Processing already opens to every sketch), so it can change the
+*bodies* of existing functions. If you add or remove a function, a global
+variable or a class, or change a function's parameters, the change can't be
+swapped in and REPL Mode restarts the sketch for you instead.
 
 The REPL Console Commands
 -------------------------
@@ -105,9 +135,17 @@ A typical "interaction" with the REPL Console may look like the following:
 
 Bugs and Feature requests
 -------------------------
-Please file bugs and feature requests [here](https://github.com/joelmoniz/REPLmode/issues).
+Please file bugs and feature requests [here](https://github.com/aprilcoffee/REPLmode/issues).
 
 Acknowledgements
 ----------------
 A huge thank you to [Manindra Moharana](http://www.mkmoharana.com/) for helping me out every step of the way- in figuring out how to implement the UI, how to get the REPL part up and running, suggesting using the hot swapper, reviewing and testing everything extremely thoroughly, and so much more.  
 Special thanks to [Florian Jenett](http://www.florianjenett.de/) for first conceiving the idea of an REPL Mode, for helping me out with the UI, and for suggesting a bunch of new handy features.
+
+Processing 4 port
+-----------------
+The original mode was written by Joel Moniz for Processing 3 during Google
+Summer of Code 2015 ([joelmoniz/REPLmode](https://github.com/joelmoniz/REPLmode)).
+Version 2.0 ports it to Processing 4: it builds with Gradle against an
+installed Processing, targets Java 17, and replaces the bundled
+HotswapAgent with hot swapping over the sketch's existing JDI connection.
