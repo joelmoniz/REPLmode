@@ -1,4 +1,8 @@
 build/
 dist/
-build.number
 bin/
+.gradle/
+.idea/
+*.iml
+.DS_Store
+local.properties
