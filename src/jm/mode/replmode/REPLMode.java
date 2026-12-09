@@ -43,30 +43,12 @@ import processing.mode.java.runner.Runner;
  * 
  */
 public class REPLMode extends JavaMode {
-  
-  /**
-   * The folder containing the intermediate .java files obtained by 
-   * pre-processing .pde files
-   */
-  File srcFolder;
-  
-  /**
-   * The folder containing the pre-processed .java files in their compiled 
-   * .class form
-   */
-  File binFolder;
-  
+
   /**
    * Folder where REPL Mode's reference is stored
    */
   protected File replReference;
 
-  /**
-   * Describes whether or not the sketch is running.
-   * @deprecated Not really used anywhere
-   */
-  boolean isRunning;
-  
   /**
    * Describes whether an REPLEditor has already been shown. Used, for example,
    * to display the welcome screen once (and only once).
@@ -87,9 +69,6 @@ public class REPLMode extends JavaMode {
     
     replReference = new File(folder, "reference");
     
-    srcFolder = null;
-    binFolder = null;        
-    isRunning = false;
     firstEditorShown = false;
   }
 
@@ -163,53 +142,50 @@ public class REPLMode extends JavaMode {
   }
   
   /**
-   * Handles the standard Java "Run" or "Present". Overridden to implement hot
-   * swapping- as opposed to creating new temporary folders to store the .java
-   * and .class files each time the sketch is run, here the same .class files
-   * have to be overwritten for the hot swapper to kick in.
-   * */
+   * Handles the standard Java "Run" or "Present". Overridden to enable hot
+   * swapping: the sketch is always built into the same pair of folders
+   * (owned by the sketch's REPLEditor), and the editor keeps hold of the
+   * runner so that saving the sketch can push the newly compiled classes
+   * into the running VM.
+   */
   @Override
   public Runner handleLaunch(Sketch sketch, RunnerListener listener,
                              final boolean present) throws SketchException {
+    REPLEditor editor = findEditor(sketch);
+    if (editor == null) {
+      return super.handleLaunch(sketch, listener, present);
+    }
 
-    /**
-     * Initialize srcFolder/binFolder is they are <code>null</code> to the
-     * location of a temporary folder. Unlike in the JavaMode, where a temporary
-     * folder is created each time the code is run, the same temporary folders
-     * are used here. This is because over-writing the .class files is what
-     * causes the code to hot swap.
-     */
-    if (srcFolder == null) {
-      srcFolder = this.base.getActiveEditor().getSketch().makeTempFolder();
-    }
-    if (binFolder == null) {
-      binFolder = this.base.getActiveEditor().getSketch().makeTempFolder();
-    }
-    
     JavaBuild build = new JavaBuild(sketch);
-    String appletClassName = build.build(srcFolder, binFolder, true);
+    String appletClassName = build.build(editor.getMainSrcFolder(),
+                                         editor.getMainBinFolder(), true);
     if (appletClassName != null) {
       final REPLRunner runtime = new REPLRunner(build, listener);
-      new Thread(new Runnable() {
-        public void run() {
-          isRunning = true;
-          if (present) {
-            runtime.present(null);
-          } else {
-            runtime.launch(null);
-          }
-          isRunning = false;
+      runtime.snapshotClasses(editor.getMainBinFolder());
+      editor.setMainRunner(runtime);
+      new Thread(() -> {
+        if (present) {
+          runtime.present(null);
+        } else {
+          runtime.launch(null);
         }
-      }).start();
+      }, "REPL Mode sketch launcher").start();
       return runtime;
     }
     return null;
   }
 
-  // @Override
-  // public Editor createEditor(Base base, String path, EditorState state) {
-  // return new REPLEditor(base, path, state, this);
-  // }
+  /**
+   * @return The REPLEditor that has <code>sketch</code> open, or null
+   */
+  private REPLEditor findEditor(Sketch sketch) {
+    for (Editor e : base.getEditors()) {
+      if (e instanceof REPLEditor && e.getSketch() == sketch) {
+        return (REPLEditor) e;
+      }
+    }
+    return null;
+  }
 
   /**
    * @return Returns the HTML file consisting of a guide for the REPL Mode 

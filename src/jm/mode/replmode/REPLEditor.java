@@ -23,6 +23,7 @@
  */
 package jm.mode.replmode;
 
+import java.awt.EventQueue;
 import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.awt.event.ComponentAdapter;
@@ -32,7 +33,6 @@ import java.io.IOException;
 
 import javax.swing.JMenu;
 import javax.swing.JMenuItem;
-import javax.swing.JPanel;
 
 import processing.app.Base;
 import processing.app.Mode;
@@ -40,7 +40,6 @@ import processing.app.Platform;
 import processing.app.Preferences;
 import processing.app.RunnerListener;
 import processing.app.Sketch;
-import processing.app.SketchCode;
 import processing.app.SketchException;
 import processing.app.Util;
 import processing.app.ui.EditorException;
@@ -48,7 +47,6 @@ import processing.app.ui.EditorFooter;
 import processing.app.ui.EditorState;
 import processing.mode.java.JavaBuild;
 import processing.mode.java.JavaEditor;
-import processing.mode.java.runner.Runner;
 
 /**
  * Handles the editor window including tool bar and menu. Has
@@ -60,11 +58,6 @@ import processing.mode.java.runner.Runner;
 public class REPLEditor extends JavaEditor {
 
   private static final long serialVersionUID = 5121439110477282724L;
-
-  /**
-   * Panel with card layout which contains the p5 console and REPL panes
-   */
-  protected JPanel consoleREPLPane;
 
   /**
    * REPL/Console Pane
@@ -79,8 +72,16 @@ public class REPLEditor extends JavaEditor {
 
   protected File untitledFolderLocation;
 
-  Runner replRuntime;
-  REPLRunner runtime;
+  /**
+   * Runner of the REPL Console's sketch window
+   */
+  private volatile REPLRunner replRunner;
+
+  /**
+   * Runner of the main sketch (the one launched with the Run button), kept
+   * so that saving can hot swap the changes into it
+   */
+  private volatile REPLRunner mainRunner;
 
   /**
    * The folder containing the intermediate .java files obtained by 
@@ -94,6 +95,13 @@ public class REPLEditor extends JavaEditor {
    */
   File replBinFolder;
 
+  /**
+   * Build folders for the main sketch. The same folders are reused for each
+   * run so the hot swapper can compare and push the compiled classes.
+   */
+  private File mainSrcFolder;
+  private File mainBinFolder;
+
   REPLMode replMode;
 
   protected REPLEditor(Base base, String path, EditorState state, Mode mode)
@@ -101,35 +109,37 @@ public class REPLEditor extends JavaEditor {
     super(base, path, state, mode);
 
     replMode = (REPLMode) mode;
-    replRuntime = null;
-    runtime = null;
 
     try {
       untitledFolderLocation = Util.createTempFolder("untitled", "repl", null);
 
-      (new File(untitledFolderLocation, sketch.getFolder().getName())).mkdirs();
-      File subdir = new File(untitledFolderLocation, sketch.getFolder()
-          .getName());
+      File subdir = new File(untitledFolderLocation, 
+                             sanitizeName(sketch.getFolder().getName()));
+      subdir.mkdirs();
 
       final File tempFile = new File(subdir, subdir.getName() + ".pde");
-      //File.createTempFile("tmp", ".pde", subdir);
       tempFile.createNewFile();
-      replTempSketch = new Sketch(tempFile.getAbsolutePath(), this);
+      // Use the editor-less constructor so that this hidden sketch doesn't
+      // get attached to (and confuse) this Editor
+      replTempSketch = new Sketch(tempFile.getAbsolutePath(), mode);
       
       replSrcFolder = replTempSketch.makeTempFolder();
       replBinFolder = replTempSketch.makeTempFolder();
-      
-      /*
-       * This is needed to add back the document listeners and make the editor
-       * show the correct code, since otherwise the line creating a new sketch
-       * for replTempSketch make the PDE think that it has switched to a new 
-       * editor
-       */
-      this.sketch.reload();
-
     } catch (IOException e) {
       e.printStackTrace();
     }
+  }
+
+  /**
+   * The REPL sketch's main class is named after the folder, so make sure
+   * the name is a valid Java identifier.
+   */
+  private static String sanitizeName(String name) {
+    String clean = name.replaceAll("[^A-Za-z0-9_]", "_");
+    if (clean.isEmpty() || !Character.isJavaIdentifierStart(clean.charAt(0))) {
+      clean = "repl_" + clean;
+    }
+    return clean;
   }
 
   /**
@@ -167,10 +177,6 @@ public class REPLEditor extends JavaEditor {
 //    internalCloseRunner();
     statusEmpty();
 
-    // do this to advance/clear the terminal window / dos prompt / etc
-    for (int i = 0; i < 10; i++)
-      System.out.println("");
-
     // clear the console on each run, unless the user doesn't want to
     if (Preferences.getBoolean("console.auto_clear")) {
       console.clear();
@@ -189,11 +195,9 @@ public class REPLEditor extends JavaEditor {
   public void handleREPLRun(String code, boolean refresh) {
     new Thread(new Runnable() {
       public void run() {
-        // TODO: Check how this is to be called, and where
         prepareInitialREPLRun(code);
         try {
-          replRuntime = handleREPLLaunch(replTempSketch, 
-                                         REPLEditor.this, refresh);
+          handleREPLLaunch(replTempSketch, REPLEditor.this, refresh);
         } catch (Exception e) {
           replConsole.getCommandPromptPane().handleException(e);
 //          No longer needed, since window doesn't close
@@ -212,95 +216,112 @@ public class REPLEditor extends JavaEditor {
     return replConsole.getCommandPromptPane();
   }
 
-  /** Handles the standard Java "Run" or "Present" */
+  /**
+   * Builds the REPL Console's sketch and either hot swaps it into the
+   * running REPL window or (re)launches that window.
+   */
   public REPLRunner handleREPLLaunch(Sketch sketch, RunnerListener listener,
-                             final boolean refresh) throws SketchException {
+                                     final boolean refresh) 
+                                         throws SketchException {
     JavaBuild build = new JavaBuild(sketch);
     String appletClassName = build.build(replSrcFolder, replBinFolder, false);
-    if (appletClassName != null) {
-      if (runtime == null || refresh || runtime.isFailedLoad()) {
-//        System.out.println("VM status at start: " + (runtime.vm() == null));
-        handleREPLStop();
-        runtime = new REPLRunner(build, listener);
-      }
-      new Thread(new Runnable() {
-        public void run() {
-          runtime.launchREPL(refresh); // this blocks until finished
-        }
-      }).start();
-   /*   else {
-        new Thread(new Runnable() {
-          public void run() {
-            runtime.recompileREPL(); // this blocks until finished
-  //          replConsole.requestFocus();
-          }
-        }).start();
-      }*/
-      return runtime;
+    if (appletClassName == null) {
+      return null;
     }
-    return null;
+
+    REPLRunner current = replRunner;
+    if (!refresh && current != null && current.isAlive()) {
+      if (current.hotSwap(replBinFolder) == REPLRunner.HotSwapResult.SWAPPED) {
+        return current;
+      }
+    }
+
+    handleREPLStop();
+    final REPLRunner runner = new REPLRunner(build, listener);
+    runner.snapshotClasses(replBinFolder);
+    replRunner = runner;
+    new Thread(runner::launchREPL, "REPL Mode console sketch").start();
+    return runner;
   }
 
   /**
-   * Event handler called when hitting the stop button. Stops a running debug
-   * session or performs standard stop action if not currently debugging.
+   * Closes the REPL Console's sketch window, if open.
    */
   public void handleREPLStop() {
-
-    try {
-      if (replRuntime != null) {
-        replRuntime.close(); // kills the window
-        replRuntime = null;
+    REPLRunner runner = replRunner;
+    replRunner = null;
+    if (runner != null) {
+      try {
+        runner.close();
+      } catch (Exception e) {
+        statusError(e);
       }
-    } catch (Exception e) {
-      statusError(e);
     }
   }
-  
-  /**
-   * Basically prepareRun(), but without the internalCloseRunner() call
-   */
-  private void customPrepareRun() {
-    statusEmpty();
 
-    // do this to advance/clear the terminal window / dos prompt / etc
-    for (int i = 0; i < 10; i++) System.out.println();
+  //---------------------------------------------------------------------------
+  // Main sketch hot swapping
 
-    // clear the console on each run, unless the user doesn't want to
-    if (Preferences.getBoolean("console.auto_clear")) {
-      console.clear();
+  File getMainSrcFolder() {
+    if (mainSrcFolder == null) {
+      mainSrcFolder = sketch.makeTempFolder();
     }
+    return mainSrcFolder;
+  }
 
-    // make sure the user didn't hide the sketch folder
-    sketch.ensureExistence();
+  File getMainBinFolder() {
+    if (mainBinFolder == null) {
+      mainBinFolder = sketch.makeTempFolder();
+    }
+    return mainBinFolder;
+  }
 
-    // make sure any edits have been stored
-    //current.setProgram(editor.getText());
-    sketch.getCurrentCode().setProgram(getText());
+  void setMainRunner(REPLRunner runner) {
+    mainRunner = runner;
   }
 
   /**
-   * Used to, in addition to the function that the handleSave() method normally
-   * performs, recompile the sketch code, so that the hot swapper kicks in and
-   * the contents of the sketch window get updated accordingly.
+   * In addition to saving, recompiles the sketch and hot swaps the new code
+   * into the running sketch window (if there is one). If the change can't be
+   * hot swapped (a method or global variable was added or removed, say), the
+   * sketch is restarted instead.
    */
   @Override
   public boolean handleSave(boolean immediately) {
     boolean res = super.handleSave(immediately);
-    
-    if (replMode.srcFolder != null && replMode.binFolder != null) {
-      customPrepareRun();
-//      handleRun();
-      JavaBuild build = new JavaBuild(sketch);
-      try {
-        build.build(replMode.srcFolder, replMode.binFolder, true);
-      } catch (SketchException e) {
-        e.printStackTrace();
-      }
+
+    final REPLRunner runner = mainRunner;
+    if (res && runner != null && runner.isAlive()) {
+      new Thread(() -> hotSwapMainSketch(runner), "REPL Mode hot swap").start();
     }
-    
     return res;
-  };
+  }
+
+  private void hotSwapMainSketch(REPLRunner runner) {
+    try {
+      JavaBuild build = new JavaBuild(sketch);
+      if (build.build(getMainSrcFolder(), getMainBinFolder(), true) == null) {
+        return;
+      }
+      switch (runner.hotSwap(getMainBinFolder())) {
+        case SWAPPED:
+          EventQueue.invokeLater(() -> statusNotice("Hot swapped."));
+          break;
+        case RESTART:
+          EventQueue.invokeLater(() -> {
+            statusNotice("The structure of the sketch changed " +
+                         "(a method or global variable was added or removed)," +
+                         " so REPL Mode restarted it.");
+            handleRun();
+          });
+          break;
+        case NOT_RUNNING:
+          break;
+      }
+    } catch (SketchException e) {
+      EventQueue.invokeLater(() -> statusError(e));
+    }
+  }
 
   /**
    * Now not only close the PDE's sketch window, but close the sketch window
@@ -309,17 +330,10 @@ public class REPLEditor extends JavaEditor {
   @Override
   public void internalCloseRunner() {
     super.internalCloseRunner();
+    mainRunner = null;
     handleREPLStop();
   }
 
-  /**
-   * Sets this Editor's code
-   */
-  @Override
-  public void setCode(SketchCode code) {
-    super.setCode(code);
-  }
-  
   //---------------------------------------------------------------------------
   
   /**
@@ -356,7 +370,7 @@ public class REPLEditor extends JavaEditor {
     item = new JMenuItem("Report a bug");
     item.addActionListener(new ActionListener() {
       public void actionPerformed(ActionEvent e) {
-        Platform.openURL("https://github.com/joelmoniz/REPLmode/issues/new");
+        Platform.openURL("https://github.com/aprilcoffee/REPLmode/issues/new");
       }
     });
     replHelpMenu.add(item);

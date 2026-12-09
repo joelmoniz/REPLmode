@@ -1,24 +1,24 @@
 /*
   An REPL/Live Coding Mode for Processing- https://github.com/joelmoniz/REPLmode
-  
+
   A mode for Processing - http://processing.org
   Developed during Google Summer of Code 2015
-  
+
   Copyright (c) 2015 Joel Moniz
-  
+
   This program is free software; you can redistribute it and/or
   modify it under the terms of the GNU General Public License
   as published by the Free Software Foundation; either version 2
   of the License, or (at your option) any later version.
-  
+
   This program is distributed in the hope that it will be useful,
   but WITHOUT ANY WARRANTY; without even the implied warranty of
   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
   GNU General Public License for more details.
-  
+
   You should have received a copy of the GNU General Public License
   along with this program; if not, write to the Free Software
-  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, 
+  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301,
   USA.
  */
 package jm.mode.replmode;
@@ -26,16 +26,18 @@ package jm.mode.replmode;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
-import java.net.URISyntaxException;
-import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
-import processing.app.Platform;
 import processing.app.RunnerListener;
 import processing.app.SketchException;
 import processing.app.exec.StreamRedirectThread;
-import processing.core.PApplet;
-import processing.data.StringList;
 import processing.mode.java.JavaBuild;
 import processing.mode.java.runner.MessageSiphon;
 import processing.mode.java.runner.Runner;
@@ -44,10 +46,7 @@ import com.sun.jdi.Field;
 import com.sun.jdi.ObjectReference;
 import com.sun.jdi.ReferenceType;
 import com.sun.jdi.Value;
-import com.sun.jdi.connect.AttachingConnector;
-import com.sun.jdi.connect.Connector;
-import com.sun.jdi.connect.Connector.Argument;
-import com.sun.jdi.connect.IllegalConnectorArgumentsException;
+import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.Event;
 import com.sun.jdi.event.EventQueue;
 import com.sun.jdi.event.EventSet;
@@ -59,248 +58,268 @@ import com.sun.jdi.request.EventRequestManager;
 import com.sun.jdi.request.ExceptionRequest;
 
 /**
- * Class overriding processing's Runner class, primarily to permit 
- * hot swapping.
- * 
- * The base Runner class is used to compile a sketch, and to provide the
- * ability to use a debugger.
+ * Runner used both for the REPL Console's sketch and for hot swapping the
+ * main sketch.
+ * <p>
+ * Earlier versions of REPL Mode relied on an external java agent
+ * (HotswapAgent + DCEVM) to reload classes. That stack does not work on the
+ * stock JDK 17 that ships with Processing 4, so hot swapping is now done
+ * directly through the JDI connection that Processing already opens to every
+ * sketch VM, via {@link VirtualMachine#redefineClasses(Map)}. A standard JVM
+ * supports redefining method bodies (which is all the REPL Console ever
+ * changes: the body of <code>draw()</code>). Structural changes such as
+ * adding a field or method are reported via {@link HotSwapResult#RESTART} so
+ * that the caller can restart the sketch instead.
  */
 public class REPLRunner extends Runner {
-  boolean isREPLWindowVisible;
-  boolean hasFailedLoad;
+
+  /** Outcome of a call to {@link #hotSwap(File)} */
+  public enum HotSwapResult {
+    /** Classes were redefined (or nothing had changed) */
+    SWAPPED,
+    /** The change could not be hot swapped; the sketch must be restarted */
+    RESTART,
+    /** There is no live VM to swap into */
+    NOT_RUNNING
+  }
+
+  /** How long to wait for a VM that is still launching before giving up */
+  private static final long VM_WAIT_MILLIS = 10_000;
+
+  /** Bytes of each class last loaded into (or swapped into) the sketch VM */
+  private final Map<String, byte[]> loadedClassBytes = new HashMap<>();
+
+  /** Set while the VM is being launched, cleared once it has exited */
+  private volatile boolean launching;
 
   public REPLRunner(JavaBuild build, RunnerListener listener)
       throws SketchException {
     super(build, listener);
-    
-    isREPLWindowVisible = false;
   }
 
+  //---------------------------------------------------------------------------
+  // REPL Console sketch
+
   /**
-   * Responsible for "launching" the sketch associated with the REPL Console
-   * @param refresh Whether the sketch window has to be closed and reopened
-   * (if true), or if it can simply hot swapped (if false)
+   * Launches the VM for the REPL Console's sketch and blocks until it exits.
    */
-  public void launchREPL(boolean refresh) {
-    // I <3 short circuiting
-    if ((!isREPLWindowVisible || refresh) && launchREPLVirtualMachine()) {
-      isREPLWindowVisible = true;
-      generateREPLTrace();
-      isREPLWindowVisible = false;
+  public void launchREPL() {
+    launching = true;
+    try {
+      if (launchVirtualMachine(false, null)) {
+        generateREPLTrace();
+      }
+    } finally {
+      launching = false;
     }
   }
 
   /**
-   * Generate the trace. Enable events, start thread to display events, start
-   * threads to forward remote error and output streams, resume the remote VM,
-   * wait for the final event, and shutdown. This is exactly the same as
-   * generateTrace() method, except that the error handling is a tad bit
-   * different, with the error displayed in the REPL Console instead of in the
-   * status area.
+   * Similar to {@link Runner#generateTrace()}, except that uncaught
+   * exceptions are reported in the REPL Console instead of the status area,
+   * and the editor's Run button state is left alone.
    */
   protected void generateREPLTrace() {
-    // Calling this seems to set something internally to make the
-    // Eclipse JDI wake up. Without it, an ObjectCollectedException
-    // is thrown on excReq.enable(). No idea why this works,
-    // but at least exception handling has returned. (Suspect that it may
-    // block until all or at least some threads are available, meaning
-    // that the app has launched and we have legit objects to talk to).
+    // See Runner.generateTrace(): without this the exception request below
+    // can fail with an ObjectCollectedException.
     vm.allThreads();
-    // The bug may not have been noticed because the test suite waits for
-    // a thread to be available, and queries it by calling allThreads().
-    // See org.eclipse.debug.jdi.tests.AbstractJDITest for the example.
 
     EventRequestManager mgr = vm.eventRequestManager();
-    // get only the uncaught exceptions
+    // only the uncaught exceptions
     ExceptionRequest excReq = mgr.createExceptionRequest(null, false, true);
-    // this version reports all exceptions, caught or uncaught
-
-    // suspend so we can step
     excReq.setSuspendPolicy(EventRequest.SUSPEND_ALL);
-    
     excReq.enable();
 
-    Thread eventThread = new Thread() {
-      public void run() {
-        try {
-          boolean connected = true;
-          while (connected) {
-            EventQueue eventQueue = vm.eventQueue();
-            // remove() blocks until event(s) available
-            EventSet eventSet = eventQueue.remove();
+    Thread eventThread = new Thread(() -> {
+      try {
+        boolean connected = true;
+        while (connected) {
+          EventQueue eventQueue = vm.eventQueue();
+          // remove() blocks until event(s) available
+          EventSet eventSet = eventQueue.remove();
 
-            for (Event event : eventSet) {
-              if (event instanceof VMStartEvent) {
-                vm.resume();
-              } else if (event instanceof ExceptionEvent) {
-                exceptionEvent((ExceptionEvent) event);
-                
-                // TODO: This is neat, but a wee bit hacky, is it not?
-                if (editor != null && editor instanceof REPLEditor) {
-                  String errMsg = editor.getStatusMessage();
-                  editor.statusEmpty();
-                  CommandPromptPane cmd = 
-                      ((REPLEditor)editor).getCommandPromptPane();
-                  if (errMsg.contains("/size_.html")) {
-                    cmd.handleException("size() cannot be called from within" + 
-                        " the REPL Console. Please use init or resize instead.");
-                  }
-                  else {
-                    cmd.handleException(errMsg);
-                  }
-                close();
-                connected = false;
+          for (Event event : eventSet) {
+            if (event instanceof VMStartEvent) {
+              vm.resume();
+            } else if (event instanceof ExceptionEvent) {
+              exceptionEvent((ExceptionEvent) event);
+              if (listener instanceof REPLEditor) {
+                REPLEditor replEditor = (REPLEditor) listener;
+                String errMsg = replEditor.getStatusMessage();
+                replEditor.statusEmpty();
+                CommandPromptPane cmd = replEditor.getCommandPromptPane();
+                if (errMsg != null && errMsg.contains("size_.html")) {
+                  cmd.handleException("size() cannot be called from within" +
+                      " the REPL Console. Please use init or resize instead.");
+                } else {
+                  cmd.handleException(errMsg);
                 }
-              } else if (event instanceof VMDisconnectEvent) {
-                connected = false;
               }
+              close();
+              connected = false;
+            } else if (event instanceof VMDisconnectEvent) {
+              connected = false;
             }
           }
-        } catch (Exception e) {
-          System.err.println("crashed in event thread due to " + e.getMessage());
-          e.printStackTrace();
         }
+      } catch (com.sun.jdi.VMDisconnectedException e) {
+        // sketch window was closed; nothing to do
+      } catch (Exception e) {
+        System.err.println("REPL Mode: event thread crashed: " + e.getMessage());
+        e.printStackTrace();
       }
-    };
+    }, "REPL Mode JDI event thread");
     eventThread.start();
 
-
-    errThread =
-      new MessageSiphon(process.getErrorStream(), this).getThread();
-
+    errThread = new MessageSiphon(process.getErrorStream(), this).getThread();
     outThread = new StreamRedirectThread("JVM stdout Reader",
-                                         process.getInputStream(),
-                                         sketchOut);
+                                         process.getInputStream(), sketchOut);
     errThread.start();
     outThread.start();
 
-    // Shutdown begins when event thread terminates
     try {
-      if (eventThread != null) eventThread.join();  // is this the problem?
-
-      // Bug #852 tracked to this next line in the code.
-      // http://dev.processing.org/bugs/show_bug.cgi?id=852
-      errThread.join(); // Make sure output is forwarded
-
-      outThread.join(); // before we exit
-
-      /* The run button is never enabled in the first place
-      // TODO this should be handled better, should it not?
-      if (editor != null) {
-        editor.deactivateRun();
-      }
-      */
+      eventThread.join();
+      errThread.join();
+      outThread.join();
     } catch (InterruptedException exc) {
-      // we don't interrupt
+      Thread.currentThread().interrupt();
     }
   }
 
+  //---------------------------------------------------------------------------
+  // Hot swapping
+
   /**
-   * Convenience method to launch the VM corresponding to the REPL Console's
-   * sketch 
-   * @return True if the VM was launched
+   * @return true if the sketch VM is up (or is still being launched)
    */
-  public boolean launchREPLVirtualMachine() {
-    return launchVirtualMachine(false, null);
+  public boolean isAlive() {
+    if (launching && vm == null) {
+      return true;
+    }
+    return vm != null && process != null && process.isAlive();
   }
 
   /**
-   * Pretty much the same as the launchVirtualMachine() of the base Runner 
-   * class, except that this adds in an extra VM argument for the hot swapper 
+   * Remembers the bytes of the classes in <code>binFolder</code> as the ones
+   * currently loaded in the sketch VM. Call this right before launching, so
+   * that the next {@link #hotSwap(File)} only redefines what changed.
    */
-  @Override
-  public boolean launchVirtualMachine(boolean presenting, String[] args) {
-    int port = 8000 + (int) (Math.random() * 1000);
-    String portStr = String.valueOf(port);
+  public void snapshotClasses(File binFolder) {
+    loadedClassBytes.clear();
+    loadedClassBytes.putAll(readClasses(binFolder));
+  }
 
-    StringList vmParams = getMachineParams();
-    StringList sketchParams = getSketchParams(presenting, args);
-
-    /**
-     * This contains the string representing the VM argument for the hot 
-     * swapper
-     */
-    String hotSwapArg = "";
-    URL url = 
-        REPLRunner.class.getProtectionDomain().getCodeSource().getLocation();
-    File currentDirectory = null;
-    try {
-      currentDirectory = new File(url.toURI());
-      hotSwapArg = "-javaagent:" 
-          + currentDirectory.getParentFile().getAbsolutePath()
-          + "/hotswap-agent.jar=autoHotswap=true";
-      hasFailedLoad = false;
-    } catch (URISyntaxException e2) {
-//      e2.printStackTrace();
-      System.err.println("The hot swapper is feeling a little sleepy right "
-          + "now. Don't worry- REPL Mode will try to wake it up");
-      hasFailedLoad = true;
+  /**
+   * Redefines, in the running sketch VM, every class in
+   * <code>binFolder</code> whose bytecode changed since the last launch or
+   * swap.
+   */
+  public synchronized HotSwapResult hotSwap(File binFolder) {
+    VirtualMachine machine = waitForVM();
+    if (machine == null || !isAlive()) {
+      return HotSwapResult.NOT_RUNNING;
     }
-    // Newer (Java 1.5+) version that uses JVMTI
-    String jdwpArg = "-agentlib:jdwp=transport=dt_socket,address=" 
-        + portStr + ",server=y,suspend=y";
-    // Everyone works the same under Java 7 (also on OS X)
-    StringList commandArgs = new StringList();
-    commandArgs.append(Platform.getJavaPath());
-    commandArgs.append(jdwpArg);
-    commandArgs.append(hotSwapArg);
-    commandArgs.append(vmParams);
-    commandArgs.append(sketchParams);
-    launchJava(commandArgs.array());
+    if (!machine.canRedefineClasses()) {
+      return HotSwapResult.RESTART;
+    }
 
-    /*
-     * This part seems to be used to get the vm, that is in turn used not only
-     * for the debugger, but to close the sketch frame as well...
-     */
-    AttachingConnector connector = (AttachingConnector)
-      findConnector("com.sun.jdi.SocketAttach");
-
-    Map<String, Argument> arguments = connector.defaultArguments();
-
-    Connector.Argument portArg = arguments.get("port");
-    portArg.setValue(portStr);
-
-    try {
-      while (true) {
-        try {
-          vm = connector.attach(arguments);
-          if (vm != null) {
-            return true;
-          }
-        } catch (IOException e) {
-          try {
-            Thread.sleep(100);
-          } catch (InterruptedException e1) {
-            e1.printStackTrace(sketchErr);
-          }
-        }
+    Map<String, byte[]> current = readClasses(binFolder);
+    Map<ReferenceType, byte[]> toRedefine = new HashMap<>();
+    for (Map.Entry<String, byte[]> entry : current.entrySet()) {
+      byte[] previous = loadedClassBytes.get(entry.getKey());
+      if (previous != null && Arrays.equals(previous, entry.getValue())) {
+        continue;
       }
-    } catch (IllegalConnectorArgumentsException exc) {
-      throw new Error("Internal error: " + exc);
+      List<ReferenceType> types = machine.classesByName(entry.getKey());
+      // Classes the VM hasn't loaded yet (new or not yet used) will be read
+      // from the bin folder when they're first needed
+      for (ReferenceType type : types) {
+        toRedefine.put(type, entry.getValue());
+      }
     }
+
+    // A class that disappeared (e.g. an inner class was removed) can't be
+    // undone without a restart
+    for (String name : loadedClassBytes.keySet()) {
+      if (!current.containsKey(name) &&
+          !machine.classesByName(name).isEmpty()) {
+        return HotSwapResult.RESTART;
+      }
+    }
+
+    if (!toRedefine.isEmpty()) {
+      try {
+        machine.redefineClasses(toRedefine);
+      } catch (UnsupportedOperationException |
+               LinkageError e) {
+        // e.g. a method or field was added/removed, or a signature changed
+        return HotSwapResult.RESTART;
+      } catch (com.sun.jdi.VMDisconnectedException e) {
+        return HotSwapResult.NOT_RUNNING;
+      }
+    }
+    loadedClassBytes.clear();
+    loadedClassBytes.putAll(current);
+    return HotSwapResult.SWAPPED;
   }
 
-  boolean isFailedLoad() {
-    return hasFailedLoad;
-  }
-  
-  @Override
   /**
-   * Overridden from Runner class for the only reason that Java doesn't 
-   * allow the static method handleCommonErrors() to be overridden... 
-   * Sigh..
+   * Waits for a VM that is still being launched to attach.
    */
+  private VirtualMachine waitForVM() {
+    long deadline = System.currentTimeMillis() + VM_WAIT_MILLIS;
+    while (vm == null && launching && System.currentTimeMillis() < deadline) {
+      try {
+        Thread.sleep(50);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        break;
+      }
+    }
+    return vm;
+  }
+
+  /**
+   * @return A map from binary class name to class file bytes, for every
+   * <code>.class</code> file in <code>binFolder</code>
+   */
+  static Map<String, byte[]> readClasses(File binFolder) {
+    Map<String, byte[]> classes = new HashMap<>();
+    if (binFolder == null || !binFolder.isDirectory()) {
+      return classes;
+    }
+    Path root = binFolder.toPath();
+    try (Stream<Path> paths = Files.walk(root)) {
+      List<Path> classFiles = paths
+          .filter(p -> p.toString().endsWith(".class"))
+          .collect(Collectors.toList());
+      for (Path p : classFiles) {
+        String rel = root.relativize(p).toString();
+        String name = rel.substring(0, rel.length() - ".class".length())
+            .replace(File.separatorChar, '.');
+        classes.put(name, Files.readAllBytes(p));
+      }
+    } catch (IOException e) {
+      e.printStackTrace();
+    }
+    return classes;
+  }
+
+  //---------------------------------------------------------------------------
+  // Error handling
+
+  /**
+   * Overridden from Runner for the only reason that Java doesn't allow the
+   * static method handleCommonErrors() to be overridden.
+   */
+  @Override
   public void exceptionEvent(ExceptionEvent event) {
     ObjectReference or = event.exception();
     ReferenceType rt = or.referenceType();
     String exceptionName = rt.name();
-    //Field messageField = Throwable.class.getField("detailMessage");
     Field messageField = rt.fieldByName("detailMessage");
-//    System.out.println("field " + messageField);
-    Value messageValue = or.getValue(messageField);
-//    System.out.println("mess val " + messageValue);
+    Value messageValue = messageField == null ? null : or.getValue(messageField);
 
-    //"java.lang.ArrayIndexOutOfBoundsException"
     int last = exceptionName.lastIndexOf('.');
     String message = exceptionName.substring(last + 1);
     if (messageValue != null) {
@@ -311,47 +330,20 @@ public class REPLRunner extends Runner {
       message += ": " + messageStr;
     }
 
-    if (editor != null) {
-      editor.deactivateRun();
-    }
-    
-    // First, try to pretty up the error
     if (!handleCommonErrors(exceptionName, message, listener, sketchErr)) {
-      // If not prettied, just report the exception and its placement
       reportException(message, or, event.thread());
-    }
-    else {
-      if (exceptionName.equals("java.lang.IllegalStateException")) {
-        close();
-        if (editor instanceof REPLEditor)
-          ((REPLEditor)editor).handleRun();
-      }
     }
   }
 
   /**
-   * Provide more useful explanations of common error messages, perhaps with
-   * a short message in the status area, and (if necessary) a longer message
-   * in the console.
+   * Provide more useful explanations of common error messages.
    *
-   * @param exceptionClass Class name causing the error (with full package name)
-   * @param message The message from the exception
-   * @param listener The Editor or command line interface that's listening for errors
    * @return true if the error was purtified, false otherwise
    */
   public static boolean handleCommonErrors(final String exceptionClass,
                                            final String message,
                                            final RunnerListener listener,
                                            final PrintStream err) {
-    if (exceptionClass.equals("java.lang.IllegalStateException")) {
-      listener.statusError("IllegalStateException: The structure of the sketch has been changed.");
-      err.println("This could be due to the addition or removal of a method or a ");
-      err.println("global variable. Not to worry though, the REPL Mode has ");
-      err.println("automatically restarted the sketch for you.");
-    }
-    else if (!Runner.handleCommonErrors(exceptionClass, message, listener, err)) {
-      return false;
-    }
-    return true;
+    return Runner.handleCommonErrors(exceptionClass, message, listener, err);
   }
 }
