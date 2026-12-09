@@ -7,6 +7,22 @@ This mode adds in a Read-Evaluate-Print-Loop console to processing in the form o
   
 The mode also brings hot swapping to the table. This enables the user to view changes made to the sketch without the need for restarting the sketch.
 
+Quick start
+-----------
+1. Get `REPLMode.zip` (from a release, or the **Build** workflow's artifacts on GitHub) and unzip it.
+2. Put the `REPLMode` folder in the `modes` folder of your sketchbook
+   (Processing > Settings > Sketchbook location), so you have
+   `modes/REPLMode/mode/REPLMode.jar`. The folder must be named exactly `REPLMode`.
+   Remove any older REPL Mode from `modes` first.
+3. Restart Processing and choose **REPL Mode** from the mode menu at the top right.
+4. **Try the console:** open the **REPL** tab at the bottom and type
+   `init 400 400`, then `ellipse(200, 200, 100, 100);`.
+5. **Try hot swapping:** run a sketch, leave its window open, change something inside
+   `draw()` and save (Ctrl/Cmd+S). The window updates without restarting.
+
+If an existing sketch opens in Java mode, switch it to REPL Mode once from the mode
+menu; Processing remembers the choice in `sketch.properties`.
+
 Using the REPL Mode- a 2 minute guide
 -------------------------------------
 
